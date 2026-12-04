@@ -321,7 +321,8 @@
     cursor:pointer;padding:3px 5px;border-radius:6px}
   .xc-item:hover{background:#f3f6fc}
   .xc-item input{accent-color:var(--brand);flex:none;margin:0}
-  .xc-idx{color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
+  /* 列标用固定宽度：A 与 AA/EY（含 M/W 等宽字母）宽度不同，不锁死会让列名起点抖动 */
+  .xc-idx{color:var(--muted);font-variant-numeric:tabular-nums;flex:none;width:20px;white-space:nowrap}
   .xc-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .xc-cnt{margin-left:auto;color:var(--muted);font-size:11px;flex:none}
   .xc-foot{display:flex;align-items:center;gap:10px;margin-top:10px;padding-top:8px;
@@ -617,7 +618,7 @@
       <button class="btn ghost sm" id="colBtn">列显隐</button>
     </div>
     <div class="col-panel hidden" id="colPanel"></div>
-    <!-- 抓取列面板：按「文件 · 工作表」分组列出底表全部列（列序号 + 列名 + 非空条数） -->
+    <!-- 抓取列面板：按「文件 · 工作表」分组列出底表全部列（Excel 列字母 + 列名 + 非空条数） -->
     <div class="xcol-panel hidden" id="extraColPanel"></div>
 
     <!-- 明细表 -->

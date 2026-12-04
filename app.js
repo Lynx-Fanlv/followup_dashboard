@@ -1021,17 +1021,30 @@ function extraTables() {
   }
   return [...seen.values()];
 }
+// 列位置 → Excel 列字母（0-based：0→A、25→Z、26→AA、154→EY）。
+// 用字母而不是「第 N 列」：用户在 Excel 里看到的就是列标，能直接对上号。
+// 注意不能用 A1 地址的 fromCharCode(65+n) 简化写法 —— 超过 26 列（底表动辄 150+ 列）必须进位。
+function colLetter(idx) {
+  let n = Number(idx) + 1, s = "";
+  if (!(n >= 1)) return "";
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
 function extraColName(cols, idx) {
   const raw = cols ? cols[idx] : null;
   const n = String(raw == null ? "" : raw).trim();
   return n || "col_" + idx;
 }
-// 同表内重名时给后出现的加「#序号」，否则表头会出现两列一模一样的名字
+// 同表内重名时给后出现的加「#列字母」，否则表头会出现两列一模一样的名字
 function extraColLabel(cols, idx) {
   const name = extraColName(cols, idx);
   let dup = 0;
   for (let i = 0; i <= idx; i++) if (extraColName(cols, i) === name) dup++;
-  return dup > 1 ? name + " #" + (idx + 1) : name;
+  return dup > 1 ? name + " #" + colLetter(idx) : name;
 }
 // 文件被删/清空后，选中项里指向已不存在表的那些要丢掉，否则表头会挂一列永远空白的列
 function pruneExtraCols() {
@@ -1062,7 +1075,7 @@ function renderDetail() {
   const cols = visibleCols();
   const xcols = activeExtraCols();
   $("#thead").innerHTML = cols.map(([, label]) => `<th>${label}</th>`).join("")
-    + xcols.map(x => `<th class="xcol" title="${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · 第 ${x.idx + 1} 列">${esc(x.label)}</th>`).join("");
+    + xcols.map(x => `<th class="xcol" title="${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · ${colLetter(x.idx)} 列">${esc(x.label)}</th>`).join("");
   const total = DATA.rows.length;
   const pages = Math.max(1, Math.ceil(total / state.pageSize));
   if (state.page > pages) state.page = pages;
@@ -1169,7 +1182,7 @@ function patCardHtml(p, idx) {
     </div>
     <div class="pat-body hidden">
       <table class="mini-table"><thead><tr><th>随访时间</th><th>药品</th><th>药店</th><th>用药状态</th><th>不规范类型</th><th>停药/减量根本原因</th><th>备注</th>${
-        xcols.map(x => `<th class="xcol" title="抓取列：${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · 第 ${x.idx + 1} 列">${esc(x.label)}</th>`).join("")
+        xcols.map(x => `<th class="xcol" title="抓取列：${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · ${colLetter(x.idx)} 列">${esc(x.label)}</th>`).join("")
       }</tr></thead>
       <tbody>${recRows}</tbody></table>
     </div>
@@ -1430,9 +1443,9 @@ function renderExtraColPanel() {
     const cnt = xcolNonEmpty(t.tkey);
     const items = (t.cols || []).map((_, i) => {
       const on = sel.has(t.tkey + "\u0000" + i);
-      return `<label class="xc-item" title="第 ${i + 1} 列 · 非空 ${cnt[i] || 0} 条">`
+      return `<label class="xc-item" title="${colLetter(i)} 列 · 非空 ${cnt[i] || 0} 条">`
         + `<input type="checkbox" data-tk="${attr(t.tkey)}" data-idx="${i}"${on ? " checked" : ""}>`
-        + `<span class="xc-idx">${String(i + 1).padStart(2, "0")}</span>`
+        + `<span class="xc-idx">${colLetter(i)}</span>`
         + `<span class="xc-name">${esc(extraColLabel(t.cols, i))}</span>`
         + `<span class="xc-cnt">${cnt[i] || 0}</span></label>`;
     }).join("");
@@ -2470,7 +2483,7 @@ window.AppCore = { loadSnapshot, build_summary, filter_records, patientsAgg, sum
   buildMs, loadSummary,
   refresh, renderGlobal, renderFiles,   // 供回归/截图脚本在无文件上传的情况下直接驱动页面
   // 「抓取列」：供回归核对分组/取值/导出列与快照还原
-  extraTables, activeExtraCols, renderExtraColPanel, extraColLabel, xcolNonEmpty,
+  extraTables, activeExtraCols, renderExtraColPanel, extraColLabel, colLetter, xcolNonEmpty,
   exportColsNow, exportValOf, XCOL_PREFIX, XCOL_STAT,
   tutStart, tutGo, tutEnd, tutLoadDemo, tutEnsureDemoData, tutClearDemo, tutMaybePrompt, tutHideCoach,
   TUT, TUT_SEEN_KEY,

@@ -363,13 +363,20 @@ async function loadWorkbook(file) {
     const aoa = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, cellDates: true });
     const aoaStr = aoa.map(r => r.map(cellStrSafe));
     const hr = detectHeaderRow(aoaStr);
+    // 「抓取列」面板显示的是 Excel 列字母（A/B/…/EY），必须保证索引 i 就是 Excel 的第 i 列（0-based）。
+    // XLSX 的 header:1 输出从 !ref 的起始列开始：若表格起始列不是 A（A 列整列为空且文件被修剪过），
+    // aoa 的第 0 项其实是 B 列，索引会整体左移 → 字母全部指错一列。这里补 null 占位对齐。
+    // 补在 detectHeaderRow 之后：表头行判定用的 aoaStr 保持原样，不受影响（补空列会改变填充率）。
+    const ref = sheet["!ref"] ? XLSX.utils.decode_range(sheet["!ref"]) : null;
+    const pad = ref && ref.s.c > 0 ? ref.s.c : 0;
+    const body = pad ? aoa.map(r => new Array(pad).fill(null).concat(r)) : aoa;
     let cols, rows;
     if (hr === 0) {
-      cols = aoa[0].map((c, i) => String(c == null ? "" : c).trim() || `col_${i}`);
-      rows = aoa.slice(1).map(r => rowToObj(cols, r));
+      cols = body[0].map((c, i) => String(c == null ? "" : c).trim() || `col_${i}`);
+      rows = body.slice(1).map(r => rowToObj(cols, r));
     } else {
-      cols = aoa[hr].map((c, i) => String(c == null ? "" : c).trim() || `col_${i}`);
-      rows = aoa.slice(hr + 1).map(r => rowToObj(cols, r));
+      cols = body[hr].map((c, i) => String(c == null ? "" : c).trim() || `col_${i}`);
+      rows = body.slice(hr + 1).map(r => rowToObj(cols, r));
     }
     out.push({ source_file: file.name, sheet_name: name, cols, rows });
   }
