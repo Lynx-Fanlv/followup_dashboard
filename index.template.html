@@ -307,6 +307,28 @@
   .col-panel.hidden{display:none}
   .col-panel label{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer}
   .col-panel input{accent-color:var(--brand)}
+  /* 抓取列面板：列数可能上百，面板自身滚动；分组标题 + 自适应多列网格 */
+  .xcol-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:10px 12px;margin:0 0 8px;max-height:320px;overflow:auto}
+  .xcol-panel.hidden{display:none}
+  .xc-empty{font-size:12px;color:var(--muted);padding:6px 2px}
+  .xc-group+.xc-group{margin-top:12px}
+  .xc-gt{display:flex;gap:6px;align-items:center;font-size:12px;font-weight:700;color:var(--text);
+    background:#f5f7fb;border-radius:6px;padding:5px 8px;margin-bottom:6px}
+  .xc-gt .xc-sheet{font-weight:400;color:var(--muted)}
+  .xc-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:2px 10px}
+  .xc-item{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text);
+    cursor:pointer;padding:3px 5px;border-radius:6px}
+  .xc-item:hover{background:#f3f6fc}
+  .xc-item input{accent-color:var(--brand);flex:none;margin:0}
+  .xc-idx{color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
+  .xc-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .xc-cnt{margin-left:auto;color:var(--muted);font-size:11px;flex:none}
+  .xc-foot{display:flex;align-items:center;gap:10px;margin-top:10px;padding-top:8px;
+    border-top:1px dashed var(--line);font-size:11px;color:var(--muted)}
+  .xc-foot .ms-act{cursor:pointer}
+  /* 抓取列在明细表/患者聚合表里的表头做一点区分，避免与默认列混淆 */
+  th.xcol{background:#eef3ff}
   .tbl-wrap{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:auto;max-height:60vh}
   table{border-collapse:collapse;width:100%;font-size:13px}
   th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
@@ -591,9 +613,12 @@
         <span class="dt-grp"><span class="dt-lbl">电话</span><button class="dt-btn active" data-field="phone" data-mode="mask">脱敏</button><button class="dt-btn" data-field="phone" data-mode="plain">不脱敏</button></span>
       </div>
       <span class="spacer"></span>
+      <button class="btn ghost sm" id="extraColBtn" title="从底表里额外摘取列：勾选后出现在明细、患者聚合与导出明细中">抓取列</button>
       <button class="btn ghost sm" id="colBtn">列显隐</button>
     </div>
     <div class="col-panel hidden" id="colPanel"></div>
+    <!-- 抓取列面板：按「文件 · 工作表」分组列出底表全部列（列序号 + 列名 + 非空条数） -->
+    <div class="xcol-panel hidden" id="extraColPanel"></div>
 
     <!-- 明细表 -->
     <div class="tbl-wrap" id="detailView">

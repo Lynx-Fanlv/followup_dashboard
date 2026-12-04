@@ -32,6 +32,8 @@ const STORE = { records: [], files: [], seq: 0 };
 let pendingFiles = [];          // 待「开始分析」的 File 列表
 let SNAP_MODE = false;          // 是否为快照打开模式（只读）
 let SNAP_SCOPE = null;          // 快照打开模式下的「数据范围」元信息（生成时写入，含是否按筛选收窄）
+// 快照里没有原始底表（_cols 被剥掉），「抓取列」的列名与来源直接来自快照自带的这份定义
+let SNAP_XCOLS = null;
 
 const TAXONOMY = STATUS_TAXONOMY;
 const SRC_LABEL = { routine: "日常随访", enrollment: "入组", overdue_purchase: "超期未购药", unknown: "未知" };
@@ -53,6 +55,9 @@ const state = { status: new Set(), subtype: null, drugs: new Set(), hospitals: n
   // 列显隐：默认不收「药店 / 执行人 / 用法用量」三列（横向太长，且多数汇报用不到），
   // 需要时在「列显隐」里勾回来即可 —— 只是默认视图，数据本身和导出明细都不受影响。
   hiddenCols: new Set(["pharmacy", "executor", "dosage_raw"]),
+  // 「抓取列」：从底表按「表 + 列序号」额外摘出来的列，选中项形如 { tkey, idx }。
+  // 不用列名存状态：底表存在重名列（「患者购药的支付方式是？」重复 3 次），按名字会串列。
+  extraCols: [],
   // 分析小结的「品种」选择：null = 用户尚未选择（卡片显示示例），Set = 用户已选（空集也算已选）
   reportDrugs: null,
   plainName: false, plainPhone: false };
@@ -64,6 +69,9 @@ const drop = $("#drop"), fileInput = $("#fileInput");
 
 /* ============ 工具函数 ============ */
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+// 放进 HTML 属性值时必须连引号一起转义：底表列名/文件名里出现英文引号并不罕见
+// （如 随访"最终".xlsx），esc() 不处理引号会把属性截断，勾选框的 data-tk 直接失效。
+function attr(s) { return esc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
 function fmtSize(n) {
   if (n < 1024) return n + " B";
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
@@ -82,6 +90,17 @@ function cleanRec(r) {
   const c = Object.assign({}, r);
   delete c.source_file; delete c._file_id; delete c._file_label; delete c._row_id;
   delete c._tutorial;   // 教程注入的示例数据标记，不应写进快照
+  // 「抓取列」：只把**已勾选**的列写进快照。底表动辄 150+ 列，全量落盘会让快照体积翻十倍；
+  // _cols（整表列名清单）在快照里用不到 —— 列名随 snap.extraCols 一起存，打开后照它还原表头。
+  delete c._cols;
+  if (c._raw) {
+    const sel = (state.extraCols || []).filter(x => x.tkey === r._tkey);
+    if (sel.length) {
+      const o = {};
+      sel.forEach(x => { o[x.idx] = r._raw[x.idx] == null ? null : r._raw[x.idx]; });
+      c._raw = o;
+    } else delete c._raw;
+  }
   return c;
 }
 
@@ -973,6 +992,8 @@ function renderFiles(files) {
     const fid = x.dataset.fid;
     STORE.records = STORE.records.filter(r => r._file_id !== fid);
     STORE.files = STORE.files.filter(f => f.id !== fid);
+    pruneExtraCols();   // 该文件的「抓取列」选择随数据一起消失
+    XCOL_STAT.clear();
     CURRENT.global = build_summary(STORE.records);
     renderGlobal(CURRENT.global);
     renderFiles(STORE.files);
@@ -983,9 +1004,65 @@ function renderFiles(files) {
 
 const visibleCols = () => DETAIL.filter(([key]) => !state.hiddenCols.has(key));
 
+/* ============ 「抓取列」：按文件/工作表分组，从底表额外摘列 ============ */
+// 底表的全部列名由解析层挂在记录上（_cols / _tkey / _raw），这里只做聚合与取值。
+// 选中状态存 { tkey, idx } —— 跨文件同名、同文件内重名列都不会互相串（重名在底表里是常态）。
+function extraTables() {
+  const seen = new Map();
+  for (const r of STORE.records) {
+    const tk = r._tkey;
+    if (!tk || !r._cols || seen.has(tk)) continue;
+    seen.set(tk, {
+      tkey: tk,
+      fileLabel: r._file_label || r.source_file || "",
+      sheet: tk.slice(String(r.source_file || "").length + 2),
+      cols: r._cols,
+    });
+  }
+  return [...seen.values()];
+}
+function extraColName(cols, idx) {
+  const raw = cols ? cols[idx] : null;
+  const n = String(raw == null ? "" : raw).trim();
+  return n || "col_" + idx;
+}
+// 同表内重名时给后出现的加「#序号」，否则表头会出现两列一模一样的名字
+function extraColLabel(cols, idx) {
+  const name = extraColName(cols, idx);
+  let dup = 0;
+  for (let i = 0; i <= idx; i++) if (extraColName(cols, i) === name) dup++;
+  return dup > 1 ? name + " #" + (idx + 1) : name;
+}
+// 文件被删/清空后，选中项里指向已不存在表的那些要丢掉，否则表头会挂一列永远空白的列
+function pruneExtraCols() {
+  const alive = new Set(extraTables().map(t => t.tkey));
+  state.extraCols = state.extraCols.filter(x => alive.has(x.tkey));
+}
+function activeExtraCols() {
+  // 快照模式：原始底表不在文件里，列定义直接用生成时固化下来的那份
+  if (SNAP_MODE && SNAP_XCOLS) {
+    return SNAP_XCOLS.map(x => ({
+      tkey: x.tkey, idx: x.idx, label: x.label || ("col_" + x.idx),
+      table: { fileLabel: x.fileLabel || "", sheet: x.sheet || "" },
+    }));
+  }
+  const byKey = new Map(extraTables().map(t => [t.tkey, t]));
+  return state.extraCols.filter(x => byKey.has(x.tkey)).map(x => {
+    const t = byKey.get(x.tkey);
+    return { tkey: x.tkey, idx: x.idx, label: extraColLabel(t.cols, x.idx), table: t };
+  });
+}
+function extraCellText(rec, tkey, idx) {
+  if (!rec || rec._tkey !== tkey || !rec._raw) return "";
+  const s = window.Pipeline.cellStr(rec._raw[idx]);
+  return s == null ? "" : String(s);
+}
+
 function renderDetail() {
   const cols = visibleCols();
-  $("#thead").innerHTML = cols.map(([, label]) => `<th>${label}</th>`).join("");
+  const xcols = activeExtraCols();
+  $("#thead").innerHTML = cols.map(([, label]) => `<th>${label}</th>`).join("")
+    + xcols.map(x => `<th class="xcol" title="${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · 第 ${x.idx + 1} 列">${esc(x.label)}</th>`).join("");
   const total = DATA.rows.length;
   const pages = Math.max(1, Math.ceil(total / state.pageSize));
   if (state.page > pages) state.page = pages;
@@ -995,7 +1072,7 @@ function renderDetail() {
   if (!total) { tb.innerHTML = ""; $("#empty").classList.remove("hidden"); }
   else {
     $("#empty").classList.add("hidden");
-    tb.innerHTML = rows.map((rec, idx) => rowHtml(rec, cols, start + idx)).join("");
+    tb.innerHTML = rows.map((rec, idx) => rowHtml(rec, cols, start + idx, xcols)).join("");
   }
   tb.querySelectorAll("tr.data-row").forEach(tr => {
     tr.onclick = () => {
@@ -1003,12 +1080,12 @@ function renderDetail() {
       const next = tr.nextElementSibling;
       if (next && next.classList.contains("expand-row")) { next.remove(); return; }
       tb.querySelectorAll("tr.expand-row").forEach(x => x.remove());
-      tr.insertAdjacentHTML("afterend", expandHtml(rec, cols.length));
+      tr.insertAdjacentHTML("afterend", expandHtml(rec, cols.length + xcols.length));
     };
   });
   renderPagination(total);
 }
-function rowHtml(rec, cols, idx) {
+function rowHtml(rec, cols, idx, xcols) {
   return `<tr class="data-row" data-idx="${idx}">` + cols.map(([key]) => {
     let v = rec[key] || "";
     if (key === "medication_status_raw") {
@@ -1022,7 +1099,9 @@ function rowHtml(rec, cols, idx) {
     }
     if (key === "remarks" || key === "stop_reduce_reason") return `<td><div class="cell-clip">${esc(v)}</div></td>`;
     return `<td>${esc(v)}</td>`;
-  }).join("") + "</tr>";
+  }).join("")
+    + (xcols || []).map(x => `<td class="xcol">${esc(extraCellText(rec, x.tkey, x.idx))}</td>`).join("")
+    + "</tr>";
 }
 function expandHtml(rec, colspan) {
   const sec = (lbl, val) => val ? `<div class="eb-row"><span class="eb-lbl">${lbl}：</span><span class="eb-val">${esc(val)}</span></div>` : "";
@@ -1060,6 +1139,7 @@ function renderPatients() {
 }
 function patCardHtml(p, idx) {
   const tags = Object.entries(p.by_status || {}).map(([s, n]) => `<span class="tag ${s}">${s} ${n}</span>`).join("");
+  const xcols = activeExtraCols();   // 与明细表同一份「抓取列」，两处口径一致
   const recs = (p.records || []).slice().sort((a, b) => {
     const ta = a.followup_time || "", tb = b.followup_time || "";
     return tb.localeCompare(ta);
@@ -1074,7 +1154,9 @@ function patCardHtml(p, idx) {
       + `<td><span class="tag ${norm}">${esc(r.medication_status_raw || norm)}</span></td>`
       + `<td style="white-space:pre-wrap">${esc(sub)}</td>`
       + `<td style="white-space:pre-wrap;max-width:240px">${esc(r.stop_reduce_reason || "")}</td>`
-      + `<td style="white-space:pre-wrap;max-width:240px">${esc(r.remarks || "")}</td></tr>`;
+      + `<td style="white-space:pre-wrap;max-width:240px">${esc(r.remarks || "")}</td>`
+      + xcols.map(x => `<td class="xcol">${esc(extraCellText(r, x.tkey, x.idx))}</td>`).join("")
+      + `</tr>`;
   }).join("");
   return `<div class="pat-card">
     <div class="pat-head">
@@ -1086,7 +1168,9 @@ function patCardHtml(p, idx) {
       <span class="pat-arrow">▸</span>
     </div>
     <div class="pat-body hidden">
-      <table class="mini-table"><thead><tr><th>随访时间</th><th>药品</th><th>药店</th><th>用药状态</th><th>不规范类型</th><th>停药/减量根本原因</th><th>备注</th></tr></thead>
+      <table class="mini-table"><thead><tr><th>随访时间</th><th>药品</th><th>药店</th><th>用药状态</th><th>不规范类型</th><th>停药/减量根本原因</th><th>备注</th>${
+        xcols.map(x => `<th class="xcol" title="抓取列：${attr(x.table.fileLabel)} · ${attr(x.table.sheet)} · 第 ${x.idx + 1} 列">${esc(x.label)}</th>`).join("")
+      }</tr></thead>
       <tbody>${recRows}</tbody></table>
     </div>
   </div>`;
@@ -1196,6 +1280,7 @@ async function ingestFiles(files, opts) {
       });
       STORE.records.push(...recs);
       STORE.files.push({ id: fid, label: f.name, count: recs.length, _tutorial: tutorial || undefined });
+      XCOL_STAT.clear();   // 底表变了，抓取列的非空统计必须重算
       added += recs.length;
     }
   }
@@ -1231,9 +1316,12 @@ if (clearAllBtnEl) clearAllBtnEl.onclick = () => {
   if (!confirm("确定清空全部已加载数据？")) return;
   STORE.records = []; STORE.files = []; STORE.seq = 0;
   state.reportDrugs = null;         // 小结的品种选择跟着数据一起重来
+  state.extraCols = [];             // 「抓取列」同理：底表没了，选中项也不能留着
+  XCOL_STAT.clear();
   CURRENT = { summary: null, global: null }; DATA = { rows: [], patients: [] };
   $("#board").classList.add("hidden");
   $("#fileChips").innerHTML = "";
+  const xp = $("#extraColPanel"); if (xp) { xp.classList.add("hidden"); xp.innerHTML = ""; }
 };
 
 /* ============ 筛选交互 ============ */
@@ -1268,10 +1356,12 @@ document.querySelectorAll(".dt-btn").forEach(b => b.onclick = () => {
   refresh();
 });
 
-// 弹出层统一管理：多选面板 + 列显隐，点击外部关闭
+// 弹出层统一管理：多选面板 + 列显隐 + 抓取列，点击外部关闭
 function closeAllPopovers() {
   document.querySelectorAll(".ms-panel:not(.hidden)").forEach(p => p.classList.add("hidden"));
   $("#colPanel").classList.add("hidden");
+  const xp = $("#extraColPanel");
+  if (xp) xp.classList.add("hidden");
 }
 function togglePanel(panel) {
   const open = !panel.classList.contains("hidden");
@@ -1288,7 +1378,8 @@ $("#reasonMsBtn").onclick = e => { e.stopPropagation(); togglePanel($("#reasonMs
 const reportMsBtnEl = $("#reportMsBtn");
 if (reportMsBtnEl) reportMsBtnEl.onclick = e => { e.stopPropagation(); togglePanel($("#reportMsPanel")); };
 document.addEventListener("click", e => {
-  if (e.target.closest(".ms") || e.target.closest("#colPanel") || e.target.closest("#colBtn")) return;
+  if (e.target.closest(".ms") || e.target.closest("#colPanel") || e.target.closest("#colBtn")
+    || e.target.closest("#extraColPanel") || e.target.closest("#extraColBtn")) return;
   closeAllPopovers();
 });
 $("#colBtn").onclick = e => {
@@ -1306,6 +1397,83 @@ $("#colBtn").onclick = e => {
   p.classList.remove("hidden");
 };
 
+/* ============ 「抓取列」选择面板 ============ */
+// 底表列很多（随访任务导出 150+ 列），打开面板时逐列统计「非空条数」，
+// 帮助判断哪列真有值（大量列是没人填的空列）。统计结果按表缓存，数据变动时清空。
+const XCOL_STAT = new Map();
+function xcolNonEmpty(tkey) {
+  if (XCOL_STAT.has(tkey)) return XCOL_STAT.get(tkey);
+  const recs = STORE.records.filter(r => r._tkey === tkey);
+  const n = recs.length && recs[0]._cols ? recs[0]._cols.length : 0;
+  const cnt = new Array(n).fill(0);
+  for (const r of recs) {
+    const raw = r._raw;
+    if (!raw) continue;
+    for (let i = 0; i < n; i++) {
+      const v = raw[i];
+      if (v != null && String(v).trim() !== "") cnt[i]++;
+    }
+  }
+  XCOL_STAT.set(tkey, cnt);
+  return cnt;
+}
+function renderExtraColPanel() {
+  const p = $("#extraColPanel");
+  if (!p) return;
+  const tables = extraTables();
+  if (!tables.length) {
+    p.innerHTML = `<div class="xc-empty">暂无可选列：请先导入底表。</div>`;
+    return;
+  }
+  const sel = new Set(state.extraCols.map(x => x.tkey + "\u0000" + x.idx));
+  p.innerHTML = tables.map(t => {
+    const cnt = xcolNonEmpty(t.tkey);
+    const items = (t.cols || []).map((_, i) => {
+      const on = sel.has(t.tkey + "\u0000" + i);
+      return `<label class="xc-item" title="第 ${i + 1} 列 · 非空 ${cnt[i] || 0} 条">`
+        + `<input type="checkbox" data-tk="${attr(t.tkey)}" data-idx="${i}"${on ? " checked" : ""}>`
+        + `<span class="xc-idx">${String(i + 1).padStart(2, "0")}</span>`
+        + `<span class="xc-name">${esc(extraColLabel(t.cols, i))}</span>`
+        + `<span class="xc-cnt">${cnt[i] || 0}</span></label>`;
+    }).join("");
+    return `<div class="xc-group">
+      <div class="xc-gt">${esc(t.fileLabel)}<span class="xc-sheet">· ${esc(t.sheet)}</span>
+        <span class="xc-sheet">· 共 ${(t.cols || []).length} 列</span></div>
+      <div class="xc-list">${items}</div></div>`;
+  }).join("") + `<div class="xc-foot">
+      <span>勾选后立刻出现在「明细 / 患者聚合」和两份导出明细里；一个都不勾时与原来完全一致。</span>
+      <span style="flex:1"></span>
+      <a class="ms-act" id="xcClear">清空选择</a>
+    </div>`;
+  p.querySelectorAll("input[type=checkbox]").forEach(cb => cb.onchange = () => {
+    const tk = cb.dataset.tk, i = Number(cb.dataset.idx);
+    if (cb.checked) {
+      if (!state.extraCols.some(x => x.tkey === tk && x.idx === i)) state.extraCols.push({ tkey: tk, idx: i });
+    } else {
+      state.extraCols = state.extraCols.filter(x => !(x.tkey === tk && x.idx === i));
+    }
+    renderCurrentView();     // 面板保持展开，表格即时跟着变
+  });
+  const clr = p.querySelector("#xcClear");
+  if (clr) clr.onclick = e => {
+    e.preventDefault(); e.stopPropagation();
+    state.extraCols = [];
+    renderExtraColPanel();
+    renderCurrentView();
+  };
+}
+// 快照里该按钮被摘除 → 必须空值保护（同类空值问题曾让快照初始化中途抛错）
+const extraColBtnEl = $("#extraColBtn");
+if (extraColBtnEl) extraColBtnEl.onclick = e => {
+  e.stopPropagation();
+  const p = $("#extraColPanel");
+  const open = !p.classList.contains("hidden");
+  closeAllPopovers();
+  if (open) return;
+  renderExtraColPanel();
+  p.classList.remove("hidden");
+};
+
 /* ============ 导出（客户端，ExcelJS 带样式；SheetJS 兜底） ============ */
 // 用药状态着色（Excel 惯例浅底深字；argb 需 8 位）
 const EXPORT_STATUS_STYLE = {
@@ -1315,24 +1483,37 @@ const EXPORT_STATUS_STYLE = {
   "联系失败": ["FFD3E3FD", "FF1C4E8F"],  // 蓝底 深蓝字
   "其他": ["FFF2F2F2", "FF595959"],      // 灰底 深灰字
 };
-function exportRowVals(r) {
-  return EXPORT_COLS.map(([k]) => {
-    let v = r[k];
-    if (k === "medication_status_raw") v = r.medication_status_raw || r.medication_status;
-    return v == null ? "" : String(v);
-  });
+// 「抓取列」在导出里的键编码：前缀 + 表键 + NUL + 列序号。
+// 不能用列名当键 —— 底表重名列（「患者购药的支付方式是？」出现 3 次）会互相覆盖。
+const XCOL_PREFIX = "\u0001x:";
+function exportColsNow() {
+  return EXPORT_COLS.concat(activeExtraCols().map(x => [XCOL_PREFIX + x.tkey + "\u0000" + x.idx, x.label]));
+}
+function exportValOf(r, key) {
+  if (key.indexOf(XCOL_PREFIX) === 0) {
+    const rest = key.slice(XCOL_PREFIX.length);
+    const cut = rest.indexOf("\u0000");
+    return extraCellText(r, rest.slice(0, cut), Number(rest.slice(cut + 1)));
+  }
+  let v = r[key];
+  if (key === "medication_status_raw") v = r.medication_status_raw || r.medication_status;
+  return v == null ? "" : String(v);
+}
+function exportRowVals(r, cols) {
+  return (cols || EXPORT_COLS).map(([k]) => exportValOf(r, k));
 }
 async function doExport(desen) {
   const recs = filter_records(STORE.records, currentKw());
   if (!recs.length) { alert("当前筛选无数据可导出"); return; }
   const rows = desen ? recs.map(r => window.Pipeline.desensitize(r)) : recs;
+  const cols = exportColsNow();   // 固定列 + 当前勾选的抓取列（勾选为空时与原来完全一致）
   const fname = desen ? "随访明细_脱敏.xlsx" : "随访明细_未脱敏.xlsx";
   const mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   // 首选 ExcelJS：表头加粗+底色+冻结、用药状态按四态着色
   if (window.ExcelJS) {
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet("随访明细");
-    ws.addRow(EXPORT_COLS.map(([, l]) => l));
+    ws.addRow(cols.map(([, l]) => l));
     const hrow = ws.getRow(1);
     hrow.height = 20;
     hrow.eachCell(c => {
@@ -1342,9 +1523,9 @@ async function doExport(desen) {
       c.border = { bottom: { style: "thin", color: { argb: "FFB0BEC5" } } };
     });
     ws.views = [{ state: "frozen", ySplit: 1 }];
-    const stateColIdx = EXPORT_COLS.findIndex(([k]) => k === "medication_status_raw");
+    const stateColIdx = cols.findIndex(([k]) => k === "medication_status_raw");
     for (const r of rows) {
-      ws.addRow(exportRowVals(r));
+      ws.addRow(exportRowVals(r, cols));
       const ridx = ws.rowCount;
       if (stateColIdx >= 0) {
         const st = r.medication_status || "其他";
@@ -1357,7 +1538,7 @@ async function doExport(desen) {
     }
     // 列宽：文本列放宽，其余按表头
     const wideCols = new Set(["remarks", "stop_reduce_reason", "summary", "dosage_raw", "medication_status_raw"]);
-    EXPORT_COLS.forEach(([k, l], i) => {
+    cols.forEach(([k, l], i) => {
       const w = wideCols.has(k) ? 46 : Math.max(8, Math.min(20, l.length + 6));
       ws.getColumn(i + 1).width = w;
     });
@@ -1366,10 +1547,10 @@ async function doExport(desen) {
     return;
   }
   // 兜底 SheetJS（无样式，仅当 exceljs 未加载时）
-  const aoa = [EXPORT_COLS.map(([, l]) => l)];
-  for (const r of rows) aoa.push(exportRowVals(r));
+  const aoa = [cols.map(([, l]) => l)];
+  for (const r of rows) aoa.push(exportRowVals(r, cols));
   const ws2 = XLSX.utils.aoa_to_sheet(aoa);
-  ws2["!cols"] = EXPORT_COLS.map(([, l], i) => ({ wch: Math.max(8, l.length + 6) }));
+  ws2["!cols"] = cols.map(([, l], i) => ({ wch: Math.max(8, l.length + 6) }));
   const wb2 = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb2, ws2, "随访明细");
   const out = XLSX.write(wb2, { bookType: "xlsx", type: "array" });
@@ -1558,6 +1739,10 @@ async function doSnapshot(desen) {
       desen, records, scope, buildAt: new Date().toISOString(),
       files: (STORE.files || []).filter(f => keepIds.has(f.id))
         .map(f => ({ id: f.id, label: f.label, count: f.count })),
+      // 「抓取列」：快照里没有原始底表（_cols 已剥），列名与来源必须随文件一起存；
+      // 每行对应的值已在上面的 cleanRec 里物化成 _raw（只含选中列）。
+      extraCols: activeExtraCols().map(x => ({ tkey: x.tkey, idx: x.idx, label: x.label,
+        fileLabel: x.table.fileLabel, sheet: x.table.sheet })),
     };
     // 转义 JSON 中的尖括号，防止内联 HTML 时提前闭合 script 标签
     const dataJson = JSON.stringify(snap).replace(/</g, "\\u003c");
@@ -1601,6 +1786,20 @@ async function doSnapshot(desen) {
       fileBarAnchor = document.createComment("filebar-removed-in-snapshot");
       fileBarEl.parentNode.replaceChild(fileBarAnchor, fileBarEl);
     }
+    // 「抓取列」入口在快照里是死控件：快照不含原始底表（_cols 已剥），放进去只能点出一个空面板。
+    // 连同已展开的面板一起摘除，序列化后原位放回。
+    const extraBtnEl = $("#extraColBtn");
+    let extraBtnAnchor = null;
+    if (extraBtnEl && extraBtnEl.parentNode) {
+      extraBtnAnchor = document.createComment("extra-col-btn-removed-in-snapshot");
+      extraBtnEl.parentNode.replaceChild(extraBtnAnchor, extraBtnEl);
+    }
+    const extraPanelEl = $("#extraColPanel");
+    let extraPanelAnchor = null;
+    if (extraPanelEl && extraPanelEl.parentNode) {
+      extraPanelAnchor = document.createComment("extra-col-panel-removed-in-snapshot");
+      extraPanelEl.parentNode.replaceChild(extraPanelAnchor, extraPanelEl);
+    }
     // 教程用过的浮层（遮罩/说明卡/提示条/首次访问引导气泡）虽然已隐藏，也不应进入快照：临时摘出，序列化后放回
     const tutNodes = [TUT.root, TUT.card, document.querySelector(".tut-coach"),
       document.querySelector(".tut-toast")].filter(Boolean);
@@ -1627,6 +1826,12 @@ async function doSnapshot(desen) {
     });
     if (fileBarEl && fileBarAnchor && fileBarAnchor.parentNode) {
       fileBarAnchor.parentNode.replaceChild(fileBarEl, fileBarAnchor);
+    }
+    if (extraBtnEl && extraBtnAnchor && extraBtnAnchor.parentNode) {
+      extraBtnAnchor.parentNode.replaceChild(extraBtnEl, extraBtnAnchor);
+    }
+    if (extraPanelEl && extraPanelAnchor && extraPanelAnchor.parentNode) {
+      extraPanelAnchor.parentNode.replaceChild(extraPanelEl, extraPanelAnchor);
     }
     // 快照为只读视图，不需要 xlsx / exceljs 库；剥离外链，避免 file:// 下加载失败
     html = html.replace('<' + 'script src="vendor/xlsx.full.min.js"></sc' + 'ript>', "");
@@ -1668,6 +1873,9 @@ function loadSnapshot(snap) {
   SNAP_SCOPE = snap.scope || null;   // 供 renderGlobal 换用「本快照统计」口径
   STORE.records = (snap.records || []).map(r => Object.assign({}, r));
   STORE.files = snap.files || [];
+  // 「抓取列」：列名/来源由快照自带；每行的值已在生成时物化进记录 _raw
+  SNAP_XCOLS = (snap.extraCols && snap.extraCols.length) ? snap.extraCols.slice() : null;
+  state.extraCols = SNAP_XCOLS ? SNAP_XCOLS.map(x => ({ tkey: x.tkey, idx: x.idx })) : [];
   state.plainName = !snap.desen;
   state.plainPhone = !snap.desen;
   $("#drop").classList.add("hidden");
@@ -1696,6 +1904,9 @@ function loadSnapshot(snap) {
   document.querySelectorAll(".desen-tog").forEach(el => el.remove());
   // 同理：快照是只读分享件，不提供「分析小结」（新快照生成时已摘除，这里兜底旧快照）
   document.querySelectorAll("#reportCard").forEach(el => el.remove());
+  // 「抓取列」：新快照生成时按钮与面板已摘除，这里兜底旧快照；
+  // 列定义改从快照自带的那份读（记录里没有 _cols 可查）。
+  ["#extraColBtn", "#extraColPanel"].forEach(s => { const el = $(s); if (el) el.remove(); });
   // 面板内的「导出」也要兜底移除：快照剥掉了 xlsx/exceljs，点下去只会弹「导出失败」
   document.querySelectorAll(".ms-tools .ms-exp").forEach(el => el.remove());
   CURRENT.global = build_summary(STORE.records);
@@ -2258,6 +2469,9 @@ window.AppCore = { loadSnapshot, build_summary, filter_records, patientsAgg, sum
   facetRows, facetFileName, doFacetExport, REASON_META_NOTE,
   buildMs, loadSummary,
   refresh, renderGlobal, renderFiles,   // 供回归/截图脚本在无文件上传的情况下直接驱动页面
+  // 「抓取列」：供回归核对分组/取值/导出列与快照还原
+  extraTables, activeExtraCols, renderExtraColPanel, extraColLabel, xcolNonEmpty,
+  exportColsNow, exportValOf, XCOL_PREFIX, XCOL_STAT,
   tutStart, tutGo, tutEnd, tutLoadDemo, tutEnsureDemoData, tutClearDemo, tutMaybePrompt, tutHideCoach,
   TUT, TUT_SEEN_KEY,
   buildDemoFile, demoRows, demoRecordsDirect, DEMO_HEADERS, DEMO_FILE };

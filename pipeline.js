@@ -270,7 +270,12 @@ function normalizeRows(rows, cols, sourceFile, sheetName) {
     if (pCol == null || !cellStr(row[Array.isArray(pCol) ? pCol[0] : pCol])) continue;
     const sourceType = detectSourceRow(row, colmap, fileSource) || "unknown";
     const rid = `${sourceFile}::${sourceType}::${sheetName || "sheet"}::${i}`;
-    const rec = { source_file: sourceFile, source_type: sourceType, _row_id: rid };
+    // 「抓取列」的数据底座：把该行的原始值（按列索引的对象）与所在表的列名清单挂在记录上。
+    // 两者都只是引用 —— rows 里的对象在解析阶段本来就已生成，此前归一化完就被丢弃；
+    // 挂着不复制数据，内存开销≈0。_tkey 用于按「文件 + 工作表」分组（重名列必须靠表+序号定位）。
+    // 仅内存态：生成快照时 cleanRec 会剥掉 _cols，并把 _raw 收窄成「已选中的列」。
+    const rec = { source_file: sourceFile, source_type: sourceType, _row_id: rid,
+      _tkey: `${sourceFile}::${sheetName || "sheet"}`, _cols: cols, _raw: row };
     for (const field of M.CANONICAL_FIELDS) {
       if (["source_file", "source_type", "remarks", "medication_status",
            "irregularity_subtype", "stop_reduce_reason"].includes(field)) continue;
